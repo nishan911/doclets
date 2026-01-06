@@ -1,0 +1,321 @@
+╔══════════════════════════════════════════════════════════════════════════════╗
+║                    DOCLETS - AWS SERVERLESS ARCHITECTURE                     ║
+║                         Document Upload System POC                           ║
+╚══════════════════════════════════════════════════════════════════════════════╝
+
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                          HIGH-LEVEL ARCHITECTURE                            │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+    ┌──────────────┐
+    │   Client/    │
+    │   Browser    │
+    └──────┬───────┘
+           │
+           │ (1) POST /uploads/initiate
+           │     {fileName, fileType, fileSize}
+           ▼
+    ┌──────────────────────────┐
+    │   API Gateway (HTTP)     │
+    │  ┌────────────────────┐  │
+    │  │ POST /uploads/     │  │
+    │  │      initiate      │  │
+    │  │ GET  /uploads/     │  │
+    │  │      {uploadId}    │  │
+    │  └────────────────────┘  │
+    └──────────┬───────────────┘
+               │
+               │ (2) Invoke
+               ▼
+    ┌─────────────────────────────────┐
+    │  Lambda: Initiate Upload        │
+    │  ┌───────────────────────────┐  │
+    │  │ - Validate request        │  │
+    │  │ - Generate uploadId       │  │
+    │  │ - Create DynamoDB record  │  │
+    │  │ - Generate presigned URL  │  │
+    │  └───────────────────────────┘  │
+    └──────┬──────────────────┬───────┘
+           │                  │
+           │ (3) Store        │ (4) Generate
+           │ metadata         │ presigned URL
+           │                  │
+           ▼                  ▼
+    ┌─────────────┐    ┌──────────────────┐
+    │  DynamoDB   │    │   S3 Bucket      │
+    │  ┌────────┐ │    │  ┌────────────┐  │
+    │  │Upload  │ │    │  │ Documents  │  │
+    │  │Metadata│ │    │  │ /uploads/  │  │
+    │  └────────┘ │    │  │ user-123/  │  │
+    │             │    │  └────────────┘  │
+    └─────────────┘    └────────┬─────────┘
+                                │
+                   (7) Direct   │
+                   Upload       │
+           ┌────────────────────┘
+           │
+    ┌──────┴───────┐
+    │   Client     │
+    │  (Browser)   │
+    └──────────────┘
+           │
+           │ Upload completes
+           │
+           ▼
+    ┌──────────────────┐
+    │   S3 Bucket      │
+    │ ┌──────────────┐ │
+    │ │ObjectCreated │ │
+    │ │   Event      │ │
+    │ └──────┬───────┘ │
+    └────────┼─────────┘
+             │
+             │ (8) Trigger
+             ▼
+    ┌─────────────────────────────────┐
+    │  Lambda: Process Completion     │
+    │  ┌───────────────────────────┐  │
+    │  │ - Extract S3 key          │  │
+    │  │ - Update DynamoDB status  │  │
+    │  │ - Trigger processing      │  │
+    │  └───────────────────────────┘  │
+    └──────────────┬──────────────────┘
+                   │
+                   │ (9) Update status
+                   ▼
+            ┌─────────────┐
+            │  DynamoDB   │
+            │  status:    │
+            │  'completed'│
+            └─────────────┘
+
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                        UPLOAD SEQUENCE FLOW                                 │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+Client          API Gateway      Lambda-1        DynamoDB        S3 Bucket
+  │                  │               │               │               │
+  │ (1) Request      │               │               │               │
+  │  Upload URL      │               │               │               │
+  ├─────────────────>│               │               │               │
+  │                  │               │               │               │
+  │                  │ (2) Invoke    │               │               │
+  │                  ├──────────────>│               │               │
+  │                  │               │               │               │
+  │                  │               │ (3) Store     │               │
+  │                  │               │  metadata     │               │
+  │                  │               ├──────────────>│               │
+  │                  │               │<──────────────┤               │
+  │                  │               │               │               │
+  │                  │               │ (4) Generate  │               │
+  │                  │               │  presigned URL│               │
+  │                  │               ├──────────────────────────────>│
+  │                  │               │<──────────────────────────────┤
+  │                  │               │               │               │
+  │                  │ (5) Return    │               │               │
+  │                  │    URL        │               │               │
+  │                  │<──────────────┤               │               │
+  │                  │               │               │               │
+  │ (6) Upload URL   │               │               │               │
+  │<─────────────────┤               │               │               │
+  │                  │               │               │               │
+  │                                                                  │
+  │ (7) Direct Upload                                                │
+  │  (POST with file + signed fields)                                │
+  ├──────────────────────────────────────────────────────────────────>
+  │<──────────────────────────────────────────────────────────────────
+  │                            204 No Content                        │
+  │                                                                  │
+  │                                                  S3 Event        │
+  │                                                     │            │
+  │                                                     ▼            │
+  │                                              Lambda-2            │
+  │                                                     │            │
+  │                                                     │ (8) Update │
+  │                                                     │    status  │
+  │                                                     ├───────────>│
+  │                                                     │            │
+
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                          SECURITY LAYERS                                    │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                         API Gateway Security                                │
+│  ┌────────────────┐  ┌────────────────┐  ┌────────────────────┐            │
+│  │   API Key      │  │    Cognito     │  │   IAM (SigV4)      │            │
+│  │  Authorization │  │  User Pools    │  │   Authorization    │            │
+│  └────────────────┘  └────────────────┘  └────────────────────┘            │
+└─────────────────────────────────────────────────────────────────────────────┘
+                                    │
+                                    ▼
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                          Lambda Execution                                   │
+│  ┌─────────────────────────────────────────────────────────────┐            │
+│  │  IAM Execution Role                                         │            │
+│  │  - s3:PutObject, s3:GetObject                               │            │
+│  │  - dynamodb:PutItem, dynamodb:GetItem, dynamodb:UpdateItem  │            │
+│  └─────────────────────────────────────────────────────────────┘            │
+└─────────────────────────────────────────────────────────────────────────────┘
+                                    │
+                    ┌───────────────┴───────────────┐
+                    ▼                               ▼
+┌──────────────────────────────┐    ┌──────────────────────────────┐
+│      S3 Security             │    │    DynamoDB Security         │
+│  ┌────────────────────────┐  │    │  ┌────────────────────────┐  │
+│  │ Block Public Access    │  │    │  │ Encryption at Rest     │  │
+│  │ Bucket Policy          │  │    │  │ IAM Policies           │  │
+│  │ SSE-S3/SSE-KMS         │  │    │  │ VPC Endpoints          │  │
+│  │ Presigned URL Policy:  │  │    │  └────────────────────────┘  │
+│  │  - 15 min expiration   │  │    │                              │
+│  │  - Content-Type check  │  │    └──────────────────────────────┘
+│  │  - Size limits         │  │
+│  └────────────────────────┘  │
+└──────────────────────────────┘
+
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                         DATA FLOW - STATES                                  │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+  ┌──────────────┐
+  │   Request    │
+  │  Initiated   │
+  └──────┬───────┘
+         │
+         ▼
+  ┌──────────────┐      ┌─────────────────┐
+  │  Validation  │─────>│  Invalid File   │──> [Error 400]
+  │ In Progress  │      │  Type/Size      │
+  └──────┬───────┘      └─────────────────┘
+         │
+         │ Valid
+         ▼
+  ┌──────────────┐
+  │   Pending    │  DynamoDB: status = 'pending'
+  │   Upload     │  Presigned URL valid for 15 min
+  └──────┬───────┘
+         │
+         ▼
+  ┌──────────────┐      ┌─────────────────┐
+  │   Upload     │─────>│  Upload Failed  │──> [Retry/Abandon]
+  │ In Progress  │      │  (Expired/      │
+  └──────┬───────┘      │   Invalid)      │
+         │              └─────────────────┘
+         │ Success
+         ▼
+  ┌──────────────┐
+  │   Upload     │  S3: Object exists
+  │  Completed   │  Triggers Lambda
+  └──────┬───────┘
+         │
+         ▼
+  ┌──────────────┐
+  │  Processing  │  Lambda updates DynamoDB
+  │    Event     │
+  └──────┬───────┘
+         │
+         ▼
+  ┌──────────────┐
+  │   Status     │  DynamoDB: status = 'completed'
+  │   Updated    │
+  └──────┬───────┘
+         │
+         ▼
+  ┌──────────────┐
+  │   Complete   │
+  └──────────────┘
+
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                      AWS RESOURCES SUMMARY                                  │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+┌────────────────┬──────────────────────────────────────────────────────────┐
+│ Service        │ Configuration                                            │
+├────────────────┼──────────────────────────────────────────────────────────┤
+│ S3 Bucket      │ - Name: doclets-uploads-{env}-{account-id}              │
+│                │ - Versioning: Enabled                                    │
+│                │ - Encryption: SSE-S3 or SSE-KMS                          │
+│                │ - CORS: Enabled for PUT/POST                             │
+│                │ - Public Access: Blocked                                 │
+├────────────────┼──────────────────────────────────────────────────────────┤
+│ DynamoDB       │ - Table: doclets-uploads-{env}                           │
+│                │ - Primary Key: uploadId (String)                         │
+│                │ - GSI: userId-createdAt-index                            │
+│                │ - Billing: On-demand or Provisioned                      │
+│                │ - TTL: Enabled on ttl attribute                          │
+├────────────────┼──────────────────────────────────────────────────────────┤
+│ Lambda         │ - Runtime: Node.js 20.x or Python 3.12                   │
+│ (Initiate)     │ - Memory: 256-512 MB                                     │
+│                │ - Timeout: 30 seconds                                    │
+│                │ - Environment: BUCKET_NAME, TABLE_NAME                   │
+├────────────────┼──────────────────────────────────────────────────────────┤
+│ Lambda         │ - Runtime: Node.js 20.x or Python 3.12                   │
+│ (Process)      │ - Memory: 128-256 MB                                     │
+│                │ - Timeout: 60 seconds                                    │
+│                │ - Trigger: S3 Event (ObjectCreated)                      │
+├────────────────┼──────────────────────────────────────────────────────────┤
+│ API Gateway    │ - Type: HTTP API (cheaper than REST)                    │
+│                │ - CORS: Enabled                                          │
+│                │ - Auth: API Key / Cognito / IAM                          │
+│                │ - Throttling: Enabled                                    │
+├────────────────┼──────────────────────────────────────────────────────────┤
+│ CloudWatch     │ - Lambda Logs: 7 day retention                           │
+│                │ - API Gateway Logs: Enabled                              │
+│                │ - Metrics: Lambda, API, S3, DynamoDB                     │
+│                │ - Alarms: Error rates, throttling                        │
+└────────────────┴──────────────────────────────────────────────────────────┘
+
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                         COST ESTIMATE (Monthly)                             │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+Assumptions: 100,000 uploads/month, avg file size 5MB
+
+┌────────────────────┬───────────────┬──────────────────┬──────────────────┐
+│ Service            │ Usage         │ Rate             │ Cost (USD)       │
+├────────────────────┼───────────────┼──────────────────┼──────────────────┤
+│ API Gateway (HTTP) │ 100K requests │ $1.00/million    │ $0.10            │
+├────────────────────┼───────────────┼──────────────────┼──────────────────┤
+│ Lambda (Initiate)  │ 100K invokes  │ $0.20/million    │ $0.02            │
+│                    │ @ 256MB, 1s   │ invokes          │                  │
+├────────────────────┼───────────────┼──────────────────┼──────────────────┤
+│ Lambda (Process)   │ 100K invokes  │ $0.20/million    │ $0.02            │
+│                    │ @ 128MB, 0.5s │ invokes          │                  │
+├────────────────────┼───────────────┼──────────────────┼──────────────────┤
+│ S3 Storage         │ 500 GB stored │ $0.023/GB        │ $11.50           │
+├────────────────────┼───────────────┼──────────────────┼──────────────────┤
+│ S3 PUT Requests    │ 100K puts     │ $0.005/1K        │ $0.50            │
+├────────────────────┼───────────────┼──────────────────┼──────────────────┤
+│ DynamoDB           │ 100K writes   │ On-demand        │ $0.13            │
+│                    │ 200K reads    │ pricing          │ $0.05            │
+├────────────────────┼───────────────┼──────────────────┼──────────────────┤
+│ CloudWatch Logs    │ 5 GB ingested │ $0.50/GB         │ $2.50            │
+├────────────────────┴───────────────┴──────────────────┼──────────────────┤
+│                                             TOTAL:    │ ~$14.82/month    │
+└───────────────────────────────────────────────────────┴──────────────────┘
+
+Note: Data transfer out, additional DynamoDB storage, and other factors may apply.
+
+
+┌─────────────────────────────────────────────────────────────────────────────┐
+│                           KEY BENEFITS                                      │
+└─────────────────────────────────────────────────────────────────────────────┘
+
+✓ Serverless - No servers to manage
+✓ Scalable - Automatically handles load
+✓ Cost-effective - Pay only for what you use
+✓ Secure - Presigned URLs with time limits and policies
+✓ Direct Upload - Files go straight to S3 (no Lambda 6MB limit)
+✓ Event-driven - Automatic post-upload processing
+✓ Monitored - CloudWatch logging and metrics
+✓ Infrastructure as Code - Reproducible with SAM/CloudFormation
+
+═══════════════════════════════════════════════════════════════════════════════
+For interactive diagrams, see ARCHITECTURE.md (Mermaid format)
+═══════════════════════════════════════════════════════════════════════════════
